@@ -1,0 +1,752 @@
+--[[
+  ═══════════════════════════════════════════════════════════════════════════
+  AI WORKBENCH  (Studio Lite companion)
+  ═══════════════════════════════════════════════════════════════════════════
+  THE COLLABORATION LOOP (you + the AI):
+      1. the AI gives you Lua code (right here in chat)
+      2. copy it -> tap [paste] in the workbench (auto-fills from clipboard)
+      3. tap [run ▶] -> the code runs INSIDE the game
+      4. everything it prints / every error lands in the output log
+      5. tap [copy output] -> paste that back to the AI
+      6. the AI fixes the code -> repeat
+    No more typing code by hand, no more guessing what broke.
+
+  "WHERE DOES IT GO" HELPERS:
+      [map game]  - dumps the game's real structure (services, containers,
+                    children) into the log. Copy it to the AI so its
+                    instructions use paths that actually exist.
+      [snoop]     - finds the game's building/scripting remotes (the API
+                    Studio Lite itself uses when you click things).
+      [part here] - spawns an anchored part at your character, in the right
+                    place (auto-detects the game's virtual workspace).
+      [new script]- creates a Script in ServerScriptService if the game has
+                    a client-visible one, and tells you exactly where.
+
+  BRIDGE MODE:
+      the workbench auto-detects "virtual service" containers (a Folder/Model
+      NAMED "Workspace" / "ServerScriptService" etc. that is not the real
+      service). When found, code you [run] gets game/workspace/script mapped
+      onto those containers, so the AI's Studio-style instructions land in
+      the right place. When not found, code runs in DIRECT mode (real
+      services) and the log says so.
+
+  OPEN / CLOSE: the floating "AW" chip - tap = open/close, drag = move it
+  anywhere, hold ~1s = lock it in place (hold again to unlock). The key V
+  toggles the window too. Re-executing is safe.
+
+  NOTE: a busy infinite loop (while true do end with no wait) can't be
+  interrupted - [stop] only works once the code yields (wait/task.wait).
+--]]
+
+local genv = (type(getgenv) == "function" and getgenv()) or _G
+if genv.__AI_WORKBENCH_UNLOAD__ then
+    pcall(genv.__AI_WORKBENCH_UNLOAD__)
+end
+
+local PlayersService    = game:GetService("Players")
+local UserInputService  = game:GetService("UserInputService")
+local StarterGui        = game:GetService("StarterGui")
+local GuiService        = game:GetService("GuiService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ReplicatedFirst   = game:GetService("ReplicatedFirst")
+local LocalPlayer       = PlayersService.LocalPlayer
+local realGame          = game
+
+local TOGGLE_KEY = Enum.KeyCode.V
+
+-- ═════════════════════════════════════════════ state
+local BG, BG_LIGHT = Color3.fromRGB(18, 18, 22), Color3.fromRGB(28, 28, 34)
+local OUTLINE, TEXT, TEXT_DIM = Color3.fromRGB(48, 48, 58), Color3.fromRGB(235, 235, 235), Color3.fromRGB(150, 150, 158)
+local ACCENT, GOOD, WARN, BAD = Color3.fromRGB(120, 180, 255), Color3.fromRGB(90, 220, 120), Color3.fromRGB(230, 200, 80), Color3.fromRGB(240, 90, 90)
+
+local connections = {}
+local gui, main, chip, codeBox
+local logLabels = {}
+local logPane, logList
+local LOGTS = 12
+local outText = {}          -- everything logged, for [copy output]
+local runnerCo = nil        -- coroutine of the running user code
+local fakeScript = nil      -- the `script` var handed to user code
+
+-- ═════════════════════════════════════════════ basics
+local function connect(sig, fn)
+    local ok, c = pcall(function() return sig:Connect(fn) end)
+    if ok and c then table.insert(connections, c) end
+end
+
+local function log(msg, color)
+    print("[ai workbench] " .. msg)
+    table.insert(outText, msg)
+    if #outText > 400 then table.remove(outText, 1) end
+    if logList == nil then return end
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundTransparency = 1
+    lbl.Size = UDim2.new(1, -8, 0, 0)
+    lbl.AutomaticSize = Enum.AutomaticSize.Y
+    lbl.Font = Enum.Font.Code
+    lbl.TextSize = LOGTS
+    lbl.TextWrapped = true
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextYAlignment = Enum.TextYAlignment.Top
+    lbl.TextColor3 = color or TEXT_DIM
+    lbl.Text = msg
+    lbl.LayoutOrder = #logLabels + 1
+    lbl.Parent = logList
+    table.insert(logLabels, lbl)
+    if #logLabels > 200 then
+        local old = table.remove(logLabels, 1)
+        pcall(function() old:Destroy() end)
+    end
+    task.defer(function()
+        if logPane then
+            logPane.CanvasPosition = Vector2.new(0,
+                math.max(logPane.AbsoluteCanvasSize.Y - logPane.AbsoluteSize.Y, 0))
+        end
+    end)
+end
+
+local function notify(title, text)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", { Title = title, Text = text, Duration = 4 })
+    end)
+end
+
+local function pathOf(inst)
+    if typeof(inst) ~= "Instance" then return tostring(inst) end
+    local parts = {}
+    local cur = inst
+    while cur ~= nil and cur ~= game do
+        table.insert(parts, 1, cur.Name)
+        cur = cur.Parent
+    end
+    return table.concat(parts, ".")
+end
+
+-- ═════════════════════════════════════════════ virtual datamodel detection
+local DETECT_NAMES = {
+    Workspace = true, ServerScriptService = true, ServerStorage = true,
+    StarterGui = true, StarterPack = true, ReplicatedFirst = true,
+    ReplicatedStorage = true, StarterPlayer = true,
+}
+local detected = {}       -- service name -> virtual container instance
+local detectionDone = false
+
+local function detectVirtual(force)
+    if detectionDone and not force then return detected end
+    detectionDone = true
+    detected = {}
+    local roots = { workspace, ReplicatedStorage, ReplicatedFirst }
+    local scanned = 0
+    local function walk(inst, depth)
+        if scanned >= 30000 or depth > 5 then return end
+        local ok, children = pcall(function() return inst:GetChildren() end)
+        if not ok or children == nil then return end
+        for _, c in ipairs(children) do
+            scanned = scanned + 1
+            local isFolder = pcall(function() return c:IsA("Folder") or c:IsA("Model") end)
+            if isFolder and DETECT_NAMES[c.Name] then
+                detected[c.Name] = c
+                log("virtual service found: " .. c.Name .. "  ->  game." .. pathOf(c), WARN)
+            end
+            if scanned < 30000 then walk(c, depth + 1) end
+        end
+    end
+    for _, r in ipairs(roots) do
+        pcall(function() walk(r, 1) end)
+    end
+    if next(detected) == nil then
+        log("no virtual service containers found - [run] uses DIRECT mode (real game services)", TEXT_DIM)
+    else
+        log("BRIDGE mode: the AI's game/workspace calls land in those containers ^", GOOD)
+    end
+    return detected
+end
+
+-- ═════════════════════════════════════════════ map / snoop (the ground truth)
+local function listChildren(svcName)
+    local s = realGame:FindFirstChild(svcName)
+    if s == nil then
+        log(svcName .. ": (not visible on the client)", TEXT_DIM)
+        return
+    end
+    local names = {}
+    pcall(function()
+        for _, c in ipairs(s:GetChildren()) do
+            names[#names + 1] = c.Name
+        end
+    end)
+    local total = #names
+    local shown = {}
+    for i = 1, math.min(total, 25) do shown[i] = names[i] end
+    local txt = table.concat(shown, ", ")
+    if total > 25 then txt = txt .. "  (+" .. (total - 25) .. " more)" end
+    log(svcName .. " [" .. total .. "]: " .. txt, TEXT_DIM)
+end
+
+local function dumpMap()
+    log("== GAME MAP - [copy output] and send this to the AI ==", ACCENT)
+    local svcs = {}
+    pcall(function()
+        for _, s in ipairs(realGame:GetChildren()) do
+            local n = 0
+            pcall(function() n = #s:GetChildren() end)
+            svcs[#svcs + 1] = s.Name .. ":" .. n
+        end
+    end)
+    log("game services: " .. table.concat(svcs, "  "), TEXT)
+    listChildren("Workspace")
+    listChildren("ReplicatedStorage")
+    listChildren("ReplicatedFirst")
+    listChildren("StarterGui")
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        local names = {}
+        pcall(function()
+            for _, c in ipairs(pg:GetChildren()) do names[#names + 1] = c.Name end
+        end)
+        log("PlayerGui [" .. #names .. "]: " .. table.concat(names, ", "), TEXT_DIM)
+    end
+    detectVirtual(true)
+    log("== END OF MAP ==", ACCENT)
+    notify("Game mapped", "Copy the output and send it to the AI")
+end
+
+local REMOTE_CLASSES = {
+    RemoteEvent = true, RemoteFunction = true, UnreliableRemoteEvent = true,
+    BindableEvent = true, BindableFunction = true,
+}
+local SNOOP_WORDS = {
+    "script", "part", "create", "build", "place", "save", "load", "run",
+    "exec", "delete", "prop", "model", "clone", "edit", "insert",
+}
+
+local function snoopRemotes()
+    local hits = {}
+    local total = 0
+    for _, root in ipairs({ ReplicatedStorage, ReplicatedFirst, workspace }) do
+        pcall(function()
+            for _, d in ipairs(root:GetDescendants()) do
+                if REMOTE_CLASSES[d.ClassName] then
+                    total = total + 1
+                    local p = string.lower(d:GetFullName())
+                    for _, w in ipairs(SNOOP_WORDS) do
+                        if string.find(p, w, 1, true) then
+                            hits[#hits + 1] = d.ClassName .. "  game." .. d:GetFullName()
+                            break
+                        end
+                    end
+                end
+            end
+        end)
+    end
+    log(string.format("snoop: %d remotes total, %d match build/script keywords:", total, #hits), ACCENT)
+    for i = 1, math.min(#hits, 40) do
+        log("    " .. hits[i], TEXT_DIM)
+    end
+    if #hits > 40 then
+        log("    ... +" .. (#hits - 40) .. " more", TEXT_DIM)
+    end
+    if #hits == 0 then
+        log("no keyword-matched remotes - Studio Lite may build locally; [map game] next", WARN)
+    end
+end
+
+-- ═════════════════════════════════════════════ the runner (bridge + sandbox)
+local gameProxy = setmetatable({}, {
+    __index = function(_, k)
+        if k == "GetService" then
+            return function(_, name)
+                local v = detected[name]
+                if v then return v end
+                return realGame:GetService(name)
+            end
+        end
+        local v = detected[k]
+        if v then return v end
+        local ok, r = pcall(function() return realGame[k] end)
+        if ok then return r end
+        return nil
+    end,
+})
+
+local function argStr(v)
+    local t = typeof(v)
+    if t == "Instance" then
+        local ok, p = pcall(function() return v:GetFullName() end)
+        if ok then return p end
+    end
+    local ok, s = pcall(tostring, v)
+    if ok then return s end
+    return "<value>"
+end
+
+local function buildEnv()
+    local baseEnv = _G
+    if type(getfenv) == "function" then
+        local ok, e = pcall(getfenv, 1)
+        if ok and type(e) == "table" then baseEnv = e end
+    end
+    if fakeScript == nil then
+        pcall(function()
+            fakeScript = Instance.new("Script")
+            fakeScript.Name = "AIUserCode"
+        end)
+    end
+    local env = {}
+    env.print = function(...)
+        local n = select("#", ...)
+        local parts = {}
+        for i = 1, n do parts[i] = argStr(select(i, ...)) end
+        log("out> " .. table.concat(parts, "  "), TEXT)
+    end
+    env.warn = function(...)
+        local n = select("#", ...)
+        local parts = {}
+        for i = 1, n do parts[i] = argStr(select(i, ...)) end
+        log("warn> " .. table.concat(parts, "  "), WARN)
+    end
+    env.game = gameProxy
+    env.workspace = detected.Workspace or workspace
+    env.script = fakeScript
+    return setmetatable(env, { __index = baseEnv })
+end
+
+local function runCode()
+    local code = string.gsub(codeBox.Text or "", "^%s*(.-)%s*$", "%1")
+    if code == "" then
+        log("code box is empty - [paste] the AI's code first", WARN)
+        return
+    end
+    detectVirtual()
+    local f, err = loadstring(code, "=(ai workbench)")
+    if f == nil then
+        log("SYNTAX ERROR: " .. tostring(err), BAD)
+        log("(copy the output and send it back to the AI)", TEXT_DIM)
+        return
+    end
+    if type(setfenv) == "function" then
+        pcall(setfenv, f, buildEnv())
+    else
+        log("setfenv unavailable - running with plain globals", WARN)
+    end
+    local co = coroutine.create(f)
+    runnerCo = co
+    local t0 = os.clock()
+    task.spawn(function()
+        local ok, r = coroutine.resume(co)
+        if runnerCo == co then runnerCo = nil end
+        if not ok then
+            log("ERROR: " .. tostring(r), BAD)
+            log("(copy the output and send it back to the AI)", TEXT_DIM)
+        else
+            log(string.format("finished in %.2fs", os.clock() - t0), GOOD)
+        end
+    end)
+    local mode = next(detected) ~= nil and "BRIDGE" or "DIRECT"
+    log("running (" .. mode .. " mode)...", ACCENT)
+end
+
+local function stopCode()
+    local co = runnerCo
+    if co == nil then
+        log("nothing is running", TEXT_DIM)
+        return
+    end
+    local st = coroutine.status(co)
+    if st == "suspended" then
+        pcall(function() coroutine.close(co) end)
+        runnerCo = nil
+        log("stopped", WARN)
+    else
+        log("script is mid-line (busy loop) - [stop] works after it yields (wait / task.wait)", WARN)
+    end
+end
+
+-- ═════════════════════════════════════════════ quick build helpers
+local function partHere()
+    detectVirtual()
+    local target = detected.Workspace or workspace
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local base = root and root.CFrame or CFrame.new(0, 20, 0)
+    local ok = pcall(function()
+        local p = Instance.new("Part")
+        p.Name = "AIPart"
+        p.Anchored = true
+        p.Size = Vector3.new(6, 1, 6)
+        p.CFrame = base * CFrame.new(0, 0, -8)
+        p.Parent = target
+    end)
+    if ok then
+        log("part created: " .. pathOf(target) .. ".AIPart", GOOD)
+        if target == workspace then
+            log("if it does NOT show in Studio Lite's explorer, the game stores builds elsewhere - [map game] + [snoop] and copy the output to the AI", WARN)
+        else
+            log("(placed into the game's virtual Workspace container)", TEXT_DIM)
+        end
+    else
+        log("could not create the part here", BAD)
+    end
+end
+
+local function newScript()
+    detectVirtual()
+    local target = detected.ServerScriptService
+    if target then
+        local ok = pcall(function()
+            local s = Instance.new("Script")
+            s.Name = "AIScript"
+            s.Parent = target
+        end)
+        if ok then
+            log("Script created: " .. pathOf(target) .. ".AIScript", GOOD)
+            log("executors can't set .Source - paste your code into it in Studio Lite's editor", TEXT_DIM)
+        end
+    else
+        log("no client-side ServerScriptService found in this game", WARN)
+        log("Studio Lite stores scripts its own way - [map game] + [snoop], copy the output to the AI", WARN)
+    end
+end
+
+-- ═════════════════════════════════════════════ clipboard helpers
+local function pasteFromClipboard()
+    local ok, s = pcall(function()
+        if type(getclipboard) ~= "function" then return nil end
+        return getclipboard()
+    end)
+    if ok and s and #s > 0 then
+        if #s > 150000 then
+            log("clipboard too big (" .. #s .. " chars) - paste into the box manually", WARN)
+            return
+        end
+        codeBox.Text = s
+        log("pasted " .. #s .. " chars from clipboard", GOOD)
+    else
+        log("clipboard is empty or getclipboard unavailable", WARN)
+    end
+end
+
+local function copyOutput()
+    if #outText == 0 then
+        log("nothing to copy yet", WARN)
+        return
+    end
+    local ok = pcall(function() setclipboard(table.concat(outText, "\n")) end)
+    if ok then
+        log("copied " .. #outText .. " lines - paste them to the AI", GOOD)
+    else
+        log("setclipboard unavailable", WARN)
+    end
+end
+
+-- ═════════════════════════════════════════════ UI (mobile first)
+local isTouch = UserInputService.TouchEnabled
+LOGTS = isTouch and 13 or 12
+
+do
+    gui = Instance.new("ScreenGui")
+    gui.Name = "AIWorkbench"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 999999
+    local ok = pcall(function()
+        gui.Parent = (type(gethui) == "function" and gethui()) or game:GetService("CoreGui")
+    end)
+    if (not ok or gui.Parent == nil) and LocalPlayer:FindFirstChild("PlayerGui") then
+        gui.Parent = LocalPlayer.PlayerGui
+    end
+
+    main = Instance.new("Frame")
+    main.AnchorPoint = Vector2.new(0.5, 0.5)
+    main.Position = UDim2.fromScale(0.5, 0.5)
+    main.BackgroundColor3 = BG
+    main.BorderSizePixel = 0
+    main.Active = true
+    main.Parent = gui
+    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 6)
+    local stroke = Instance.new("UIStroke", main)
+    stroke.Color = OUTLINE
+    stroke.Thickness = 1
+
+    local TOPH = isTouch and 40 or 32
+    local BTNH = isTouch and 38 or 26
+    local CODEH = isTouch and 72 or 108
+
+    local function refit()
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(640, 360)
+        local w = math.clamp(math.floor(vp.X) - 20, 430, 620)
+        local h = math.clamp(math.floor(vp.Y) - 16, 372, 640)
+        main.Size = UDim2.fromOffset(w, h)
+    end
+    refit()
+    pcall(function()
+        workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(refit)
+    end)
+
+    local topbar = Instance.new("Frame")
+    topbar.Size = UDim2.new(1, 0, 0, TOPH)
+    topbar.BackgroundColor3 = BG_LIGHT
+    topbar.BorderSizePixel = 0
+    topbar.Parent = main
+    Instance.new("UICorner", topbar).CornerRadius = UDim.new(0, 6)
+
+    local title = Instance.new("TextLabel")
+    title.BackgroundTransparency = 1
+    title.Position = UDim2.fromOffset(10, 0)
+    title.Size = UDim2.new(1, -60, 1, 0)
+    title.Font = Enum.Font.Code
+    title.TextSize = isTouch and 15 or 14
+    title.TextColor3 = TEXT
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = "AI Workbench  [V]"
+    title.Parent = topbar
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.AnchorPoint = Vector2.new(1, 0.5)
+    closeBtn.Position = UDim2.new(1, -8, 0.5, 0)
+    closeBtn.Size = UDim2.fromOffset(isTouch and 34 or 24, isTouch and 30 or 20)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(120, 40, 40)
+    closeBtn.TextColor3 = TEXT
+    closeBtn.Font = Enum.Font.Code
+    closeBtn.TextSize = isTouch and 14 or 12
+    closeBtn.Text = "X"
+    closeBtn.AutoButtonColor = false
+    closeBtn.BorderSizePixel = 0
+    closeBtn.Parent = topbar
+    Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 4)
+    closeBtn.MouseButton1Click:Connect(function() main.Visible = false end)
+
+    local dragging, dragStart, startPos = false, nil, nil
+    topbar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, input.Position, main.Position
+        end
+    end)
+    connect(UserInputService.InputChanged, function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            main.AnchorPoint = Vector2.new(0, 0)
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+    connect(UserInputService.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+    connect(UserInputService.InputBegan, function(input, processed)
+        if not processed and input.KeyCode == TOGGLE_KEY then
+            main.Visible = not main.Visible
+        end
+    end)
+
+    -- code box (the AI's code lands here)
+    codeBox = Instance.new("TextBox")
+    codeBox.Position = UDim2.fromOffset(8, TOPH + 8)
+    codeBox.Size = UDim2.new(1, -16, 0, CODEH)
+    codeBox.BackgroundColor3 = BG_LIGHT
+    codeBox.TextColor3 = TEXT
+    codeBox.PlaceholderText = "paste the AI's Lua here..."
+    codeBox.PlaceholderColor3 = TEXT_DIM
+    codeBox.Text = ""
+    codeBox.Font = Enum.Font.Code
+    codeBox.TextSize = isTouch and 12 or 11
+    codeBox.MultiLine = true
+    codeBox.TextWrapped = true
+    codeBox.ClearTextOnFocus = false
+    codeBox.TextXAlignment = Enum.TextXAlignment.Left
+    codeBox.TextYAlignment = Enum.TextYAlignment.Top
+    codeBox.Parent = main
+    Instance.new("UICorner", codeBox).CornerRadius = UDim.new(0, 4)
+    local cbPad = Instance.new("UIPadding", codeBox)
+    cbPad.PaddingLeft = UDim.new(0, 6)
+    cbPad.PaddingRight = UDim.new(0, 6)
+    cbPad.PaddingTop = UDim.new(0, 4)
+    cbPad.PaddingBottom = UDim.new(0, 4)
+
+    -- action grid (3 rows)
+    local controls = Instance.new("Frame")
+    controls.Position = UDim2.fromOffset(8, TOPH + 8 + CODEH + 6)
+    controls.Size = UDim2.new(1, -16, 0, 3 * (BTNH + 6) + 6)
+    controls.BackgroundTransparency = 1
+    controls.Parent = main
+    local grid = Instance.new("UIGridLayout", controls)
+    grid.CellSize = UDim2.new(1 / 3, -6, 0, BTNH)
+    grid.CellPadding = UDim2.fromOffset(6, 6)
+    grid.SortOrder = Enum.SortOrder.LayoutOrder
+
+    local order = 0
+    local function mkBtn(text, fn, accent, danger)
+        order = order + 1
+        local b = Instance.new("TextButton")
+        b.BackgroundColor3 = (accent and ACCENT) or (danger and Color3.fromRGB(150, 45, 45)) or BG_LIGHT
+        b.TextColor3 = (accent or danger) and Color3.fromRGB(18, 18, 22) or TEXT
+        b.Font = Enum.Font.Code
+        b.TextSize = isTouch and 12 or 11
+        b.Text = text
+        b.AutoButtonColor = false
+        b.BorderSizePixel = 0
+        b.LayoutOrder = order
+        b.Parent = controls
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+        b.MouseButton1Click:Connect(function() pcall(fn) end)
+        return b
+    end
+
+    mkBtn("paste", pasteFromClipboard)
+    mkBtn("run ▶", runCode, true)
+    mkBtn("stop ■", stopCode, false, true)
+    mkBtn("map game", dumpMap)
+    mkBtn("snoop", snoopRemotes)
+    mkBtn("part here", partHere)
+    mkBtn("new script", newScript)
+    mkBtn("copy output", copyOutput)
+    mkBtn("clear log", function()
+        for _, l in ipairs(logLabels) do pcall(function() l:Destroy() end) end
+        logLabels = {}
+        outText = {}
+    end)
+
+    -- log / output pane
+    logPane = Instance.new("ScrollingFrame")
+    logPane.Position = UDim2.fromOffset(8, TOPH + 8 + CODEH + 6 + 3 * (BTNH + 6) + 6 + 6)
+    logPane.Size = UDim2.new(1, -16, 1, -(TOPH + 16 + CODEH + 6 + 3 * (BTNH + 6) + 6 + 6))
+    logPane.BackgroundColor3 = BG_LIGHT
+    logPane.BorderSizePixel = 0
+    logPane.ScrollBarThickness = isTouch and 8 or 4
+    logPane.CanvasSize = UDim2.new(0, 0, 0, 0)
+    logPane.Parent = main
+    Instance.new("UICorner", logPane).CornerRadius = UDim.new(0, 4)
+    local pad = Instance.new("UIPadding", logPane)
+    pad.PaddingLeft = UDim.new(0, 6)
+    pad.PaddingRight = UDim.new(0, 6)
+    pad.PaddingTop = UDim.new(0, 4)
+    pad.PaddingBottom = UDim.new(0, 4)
+    logList = Instance.new("Frame")
+    logList.BackgroundTransparency = 1
+    logList.Size = UDim2.new(1, 0, 1, 0)
+    logList.Parent = logPane
+    local ll = Instance.new("UIListLayout", logList)
+    ll.Padding = UDim.new(0, 2)
+    ll.SortOrder = Enum.SortOrder.LayoutOrder
+
+    -- floating chip: tap = open/close, drag = move, hold = lock
+    chip = Instance.new("TextButton")
+    chip.AnchorPoint = Vector2.new(1, 1)
+    chip.Position = UDim2.new(1, -12, 1, -84)
+    chip.Size = UDim2.fromOffset(isTouch and 56 or 44, isTouch and 56 or 44)
+    chip.BackgroundColor3 = ACCENT
+    chip.TextColor3 = Color3.fromRGB(18, 18, 22)
+    chip.Font = Enum.Font.Code
+    chip.TextSize = isTouch and 16 or 13
+    chip.Text = "AW"
+    chip.AutoButtonColor = true
+    chip.BorderSizePixel = 0
+    chip.ZIndex = 5
+    chip.Parent = gui
+    Instance.new("UICorner", chip).CornerRadius = UDim.new(1, 0)
+
+    local chipLocked = false
+    local chipHeld, chipMoved, chipT0, chipGrab = false, false, 0, nil
+    local lastLockHint = 0
+    local function renderChip()
+        if chipLocked then
+            chip.Text = "AW 🔒"
+            chip.BackgroundColor3 = WARN
+        else
+            chip.Text = "AW"
+            chip.BackgroundColor3 = ACCENT
+        end
+        chip.TextColor3 = Color3.fromRGB(18, 18, 22)
+    end
+    chip.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            chipHeld, chipMoved, chipGrab = true, false, nil
+            chipT0 = os.clock()
+        end
+    end)
+    connect(UserInputService.InputChanged, function(input)
+        if not chipHeld then return end
+        if input.UserInputType ~= Enum.UserInputType.Touch
+            and input.UserInputType ~= Enum.UserInputType.MouseMovement then
+            return
+        end
+        if chipLocked then
+            if os.clock() - lastLockHint > 3 then
+                lastLockHint = os.clock()
+                log("chip is locked - hold it for ~1s to unlock dragging", TEXT_DIM)
+            end
+            return
+        end
+        if chipGrab == nil then
+            local ap = chip.AbsolutePosition
+            chip.AnchorPoint = Vector2.new(0, 0)
+            chip.Position = UDim2.fromOffset(ap.X, ap.Y)
+            chipGrab = { sx = input.Position.X, sy = input.Position.Y, ax = ap.X, ay = ap.Y }
+        end
+        local x = chipGrab.ax + (input.Position.X - chipGrab.sx)
+        local y = chipGrab.ay + (input.Position.Y - chipGrab.sy)
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(640, 360)
+        local sz = chip.AbsoluteSize
+        x = math.clamp(x, 2, math.max(2, vp.X - sz.X - 2))
+        y = math.clamp(y, 2, math.max(2, vp.Y - sz.Y - 2))
+        chip.Position = UDim2.fromOffset(math.floor(x + 0.5), math.floor(y + 0.5))
+        chipMoved = true
+    end)
+    connect(UserInputService.InputEnded, function(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1
+            and input.UserInputType ~= Enum.UserInputType.Touch then
+            return
+        end
+        if not chipHeld then return end
+        chipHeld = false
+        if chipMoved then return end
+        if os.clock() - chipT0 >= 0.6 then
+            chipLocked = not chipLocked
+            renderChip()
+            log("chip " .. (chipLocked and "LOCKED in place (hold again to unlock)" or "unlocked - drag it anywhere"), TEXT_DIM)
+        else
+            main.Visible = not main.Visible
+        end
+    end)
+    renderChip()
+end
+
+-- ═════════════════════════════════════════════ boot
+log("AI workbench loaded - [V] or the AW chip (tap open / drag move / hold lock)", GOOD)
+log("THE LOOP: AI gives code -> [paste] -> [run ▶] -> [copy output] -> paste back to the AI", TEXT)
+
+-- prefill from clipboard if it looks like code (copy the AI's script, then just open this)
+pcall(function()
+    if type(getclipboard) ~= "function" then return end
+    local s = getclipboard()
+    if s and #s > 0 and #s < 150000
+        and (string.find(s, "local ", 1, true) or string.find(s, "function ", 1, true)
+            or string.find(s, "Instance", 1, true) or string.find(s, "game", 1, true)) then
+        codeBox.Text = s
+        log("prefilled the code box from your clipboard (" .. #s .. " chars)", GOOD)
+    end
+end)
+
+detectVirtual()
+
+-- ═════════════════════════════════════════════ unload
+genv.__AI_WORKBENCH_UNLOAD__ = function()
+    for _, c in ipairs(connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    connections = {}
+    if runnerCo then
+        pcall(function() coroutine.close(runnerCo) end)
+        runnerCo = nil
+    end
+    pcall(function() if fakeScript then fakeScript:Destroy() end end)
+    pcall(function() gui:Destroy() end)
+end
